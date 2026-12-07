@@ -1,0 +1,80 @@
+name: Central DevSecOps Security Projet
+
+on:
+  workflow_call:
+    inputs:
+      docker_image:
+        description: "Docker image name"
+        required: false
+        type: string
+        default: "application:security-scan"
+
+  permissions:
+    contents: read
+
+  jobs:
+    gitleaks:
+      name: Secret Decetection
+      runs-on: ubuntu-latest
+      steps:
+        - uses: actions/checkout@v4
+
+        - names: Gitleaks
+          run: |
+            docker run --rm \
+              -v "$GITHUB_WORKSPACE:/repo" \
+              ghcr.io/gitleaks/gitleaks:latest \
+              dir --redact /repo
+
+    semgrep:
+      name: SAST
+      runs-on: ubuntu-latest
+      steps:
+        - uses: actions/checkout@v4
+
+        - names: Semgrep
+          run: |
+            docker run --rm \
+              -v "$GITHUB_WORKSPACE:/src" \
+              semgrep/semgrep:latest \
+              semgrep scan --config p/default --error /src
+
+    trivy:
+      name: SCA
+      runs-on: ubuntu-latest
+      steps:
+        - uses: actions/checkout@v4
+
+        - name: Trivy filesystem
+          uses: aquasecurity/trivy-action@0.33.0
+          with:
+            scan-type: fs
+            scan-ref: .
+            scanners: vuln
+            severity: HIGH,CRITICAL
+            ignore-unfixed: true
+            exit-code: '1'
+
+    docker:
+      name: Docker Image Security
+      runs-on: ubuntu-latest
+      steps:
+        - uses: actions/checkout@v4
+
+        - name: Build image
+          run: docker build -t ${{ inputs.docker_image }} .
+
+        - name: Scan image
+          uses: aquasecurity/trivy-action@0.33.0
+          with:
+            scan-type: image
+            image-ref: ${{ inputs.docker_image }}
+            scanners: vuln
+            severity: HIGH,CRITICAL
+            ignore-unfixed: true
+            exit-code: '1'
+
+
+
+
+
