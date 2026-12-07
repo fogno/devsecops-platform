@@ -26,6 +26,75 @@ jobs:
             ghcr.io/gitleaks/gitleaks:latest \
             dir --redact /repo
 
+  unit-tests:
+    name: Unit Tests and Coverage
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Run unit tests and JaCoCo
+        run: |
+          mvn clean \
+            org.jacoco:jacoco-maven-plugin:0.8.13:prepare-agent \
+            test \
+            org.jacoco:jacoco-maven-plugin:0.8.13:report
+
+      - name: Coverage Quality Gate
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          MIN_COVERAGE = 80
+
+          root = ET.parse(
+              "target/site/jacoco/jacoco.xml"
+          ).getroot()
+
+          counter = root.find("./counter[@type='LINE']")
+
+          if counter is None:
+              raise SystemExit("Coverage data missing")
+
+          covered = int(counter.attrib["covered"])
+          missed = int(counter.attrib["missed"])
+          total = covered + missed
+
+          if total == 0:
+              raise SystemExit("No lines measured")
+
+          coverage = covered / total * 100
+
+          print(f"Coverage: {coverage:.2f}%")
+          print(f"Required: {MIN_COVERAGE}%")
+
+          with open(__import__("os").environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## JaCoCo Quality Gate\n")
+              f.write(f"- Coverage: {coverage:.2f}%\n")
+              f.write(f"- Required: {MIN_COVERAGE}%\n")
+              f.write("- Result: " + ("PASS" if coverage >= MIN_COVERAGE else "FAIL") + "\n")
+
+          if coverage < MIN_COVERAGE:
+              raise SystemExit("QUALITY GATE FAILED")
+
+          print("QUALITY GATE PASSED")
+          PY
+
+      - name: Upload JaCoCo report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jacoco-report
+          path: target/site/jacoco/
+
+
   semgrep:
     name: SAST
     runs-on: ubuntu-latest
@@ -73,3 +142,44 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: '1'
+
+  quality-gate:
+    name: Global Quality Gate
+    runs-on: ubuntu-latest
+
+    needs:
+      - unit-tests
+    if: ${{ always() }}
+
+    steps:
+      - name: Check all security results
+        env:
+          UNIT_TESTS: ${{ needs.unit-tests.result }}
+          SAST: ${{ needs.sast.result }}
+          SECRETS: ${{ needs.secrets.result }}
+          SCA: ${{ needs.sca.result }}
+          DOCKER_SCAN: ${{ needs.docker-scan.result }}
+          DOCKER_IMAGE: ${{ inputs.docker_image }}
+        run: |
+          echo "Unit tests: $UNIT_TESTS"
+          echo "SAST: $SAST"
+          echo "Secrets: $SECRETS"
+          echo "SCA: $SCA"
+          echo "Docker: $DOCKER_SCAN"
+          
+          if [[ "$UNIT_TESTS" != "success" ||
+                "$SAST" != "success" ||
+                "$SECRETS" != "success" ||
+                "$SCA" != "success" ]]; then
+            echo "GLOBAL QUALITY GATE FAILED"
+            exit 1
+          fi
+          
+          if [[ -n "$DOCKER_IMAGE" &&
+                "$DOCKER_SCAN" != "success" ]]; then
+            echo "DOCKER SECURITY GATE FAILED"
+            exit 1
+          fi
+          
+          echo "GLOBAL QUALITY GATE PASSED"
+  
