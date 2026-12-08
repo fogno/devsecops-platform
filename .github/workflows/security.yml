@@ -21,11 +21,17 @@ jobs:
 
       - name: Gitleaks
         run: |
-            docker run --rm \
-            -v "$GITHUB_WORKSPACE:/repo" \
+          mkdir -p reports
+          
+          docker run --rm \
+            -v "$PWD:/repo" \
             ghcr.io/gitleaks/gitleaks:latest \
-            dir --redact /repo
-
+            git /repo \
+            --verbose \
+            --redact=100 \
+            --report-format json \
+            --report-path /repo/reports/gitleaks.json \
+            --exit-code 1
   unit-tests:
     name: Unit Tests and Coverage
     runs-on: ubuntu-latest
