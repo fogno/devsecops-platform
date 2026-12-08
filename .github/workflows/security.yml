@@ -11,34 +11,92 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
+  # Stage 1 - Source security and quality
   gitleaks:
-    name: Secret Decetection
+    name: Stage 1 - Secret Decetection
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # niveau de profondeur à 0 pour analyser tous les commits
+          persist-credentials: false
 
-      - name: Gitleaks
+      - name: Gitleaks - Git History
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EVENT: ${{ github.event_name }}
         run: |
-          mkdir -p reports
-          
-          docker run --rm \
-            -v "$PWD:/repo" \
+            set -euo pipefail
+            
+            mkdir -p "$RUNNER_TEMP/gitleaks"
+            
+            CURRENT_SHA=$(git rev-parse HEAD)
+            
+            if [[ "$EVENT" == "pull_request" ]]; then
+              START_SHA="$BASE_SHA"
+            else
+              START_SHA="$BEFORE_SHA"
+            fi
+            
+            if [[ -z "$START_SHA" ]] ||
+               ! git merge-base --is-ancestor "$START_SHA" "$CURRENT_SHA"; then
+              RANGE="$CURRENT_SHA"
+            else
+              RANGE="$START_SHA..$CURRENT_SHA"
+            fi
+            
+            echo "Scanning commits: $RANGE"
+            
+            docker run --rm \
+              --user "$(id -u):$(id -g)" \
+              -v "$PWD:/repo:ro" \
+              -v "$RUNNER_TEMP/gitleaks:/reports" \
+              ghcr.io/gitleaks/gitleaks:latest \
+              git /repo \
+              --log-opts="$RANGE" \
+              --verbose \
+              --redact=100 \
+              --report-format json \
+              --report-path /reports/gitleaks-history.json \
+              --exit-code 1
+
+      - name: Gitleaks - Current Files
+        if: ${{ !cancelled() }}
+        run: |
+            mkdir -p "$RUNNER_TEMP/gitleaks"
+            
+            docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -v "$PWD:/repo:ro" \
+            -v "$RUNNER_TEMP/gitleaks:/reports" \
             ghcr.io/gitleaks/gitleaks:latest \
-            git /repo \
+            dir /repo \
             --verbose \
             --redact=100 \
             --report-format json \
-            --report-path /repo/reports/gitleaks.json \
+            --report-path /reports/gitleaks-files.json \
             --exit-code 1
+
+      - name: Upload Gitleaks Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitleaks-reports
+          path: ${{ runner.temp }}/gitleaks/
+          retention-days: 30
+
   unit-tests:
-    name: Unit Tests and Coverage
+    name: Stage 1 - Unit Tests and Coverage
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          persist-credentials: false
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
@@ -92,34 +150,50 @@ jobs:
 
           print("QUALITY GATE PASSED")
           PY
-
       - name: Upload JaCoCo report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: jacoco-report
           path: target/site/jacoco/
-
+          retention-days: 30
+      - name: Upload JUnit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-reports
+          path: target/surefire-reports/
+          retention-days: 30
 
   semgrep:
-    name: SAST
+    name: Stage 1 - SAST
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          persist-credentials: false
       - name: Semgrep
         run: |
-          docker run --rm \
-            -v "$GITHUB_WORKSPACE:/src" \
-            semgrep/semgrep:latest \
-            semgrep scan --config p/default --error /src
+          mkdir -p "$RUNNER_TEMP/semgrep"
+          docker run --rm -v "$PWD:/src:ro" \
+            -v "$RUNNER_TEMP/semgrep:/reports" \
+            semgrep/semgrep:latest semgrep scan --config p/default \
+            --error --strict --json --output /reports/semgrep.json /src
+      - name: Upload Semgrep report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semgrep-report
+          path: ${{ runner.temp }}/semgrep/
+          retention-days: 30
 
   trivy:
-    name: SCA
+    name: Stage 1 - SCA
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          persist-credentials: false
       - name: Trivy filesystem
         uses: aquasecurity/trivy-action@0.35.0
         with:
@@ -127,17 +201,48 @@ jobs:
           scan-ref: .
           scanners: vuln
           severity: HIGH,CRITICAL
-          ignore-unfixed: true
+          ignore-unfixed: false
           exit-code: '1'
 
-  docker:
-    name: Docker Image Security
+
+
+  # Stage 2 - Source quality gate
+  source-quality-gate:
+    name: Stage 2 - Source Quality Gate
     runs-on: ubuntu-latest
+    needs: [gitleaks, unit-tests, semgrep, trivy]
+    if: ${{ always() }}
+    steps:
+      - name: Validate source controls
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import os, json
+          results = json.loads(os.environ['RESULTS'])
+          passed = all(v['result'] == 'success' for v in results.values())
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write('## Source Quality Gate\n\n| Control | Result |\n|---|---|\n')
+              for name, value in results.items():
+                  f.write(f"| {name} | {value['result']} |\n")
+              f.write(f'\n**{"PASS" if passed else "FAIL"}**\n')
+          raise SystemExit(0 if passed else 1)
+          PY
+
+  # STAGE 3 - CONTAINER SECURITY
+  docker:
+    name: Stage 3 - Docker Image Security
+    runs-on: ubuntu-latest
+    needs: source-quality-gate
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Build image
-        run: docker build -t ${{ inputs.docker_image }} .
+        env:
+          DOCKER_IMAGE: ${{ inputs.docker_image }}
+        run: docker build -t "$DOCKER_IMAGE" .
 
       - name: Scan image
         uses: aquasecurity/trivy-action@0.33.0
@@ -146,46 +251,40 @@ jobs:
           image-ref: ${{ inputs.docker_image }}
           scanners: vuln
           severity: HIGH,CRITICAL
-          ignore-unfixed: true
+          ignore-unfixed: false
+          format: json
+          output: trivy-image.json
           exit-code: '1'
 
+      - name: Upload image report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-image-report
+          path: trivy-image.json
+          retention-days: 30
+
+
+  # STAGE 4 - GLOBAL QUALITY GATE
   quality-gate:
-    name: Global Quality Gate
+    name: Stage 4 - Global Quality Gate
     runs-on: ubuntu-latest
-
-    needs:
-      - unit-tests
+    needs: [gitleaks, unit-tests, semgrep, trivy, source-quality-gate, docker]
     if: ${{ always() }}
-
     steps:
-      - name: Check all security results
+      - name: Validate all controls
         env:
-          UNIT_TESTS: ${{ needs.unit-tests.result }}
-          SAST: ${{ needs.sast.result }}
-          SECRETS: ${{ needs.secrets.result }}
-          SCA: ${{ needs.sca.result }}
-          DOCKER_SCAN: ${{ needs.docker-scan.result }}
-          DOCKER_IMAGE: ${{ inputs.docker_image }}
+          RESULTS: ${{ toJSON(needs) }}
         run: |
-          echo "Unit tests: $UNIT_TESTS"
-          echo "SAST: $SAST"
-          echo "Secrets: $SECRETS"
-          echo "SCA: $SCA"
-          echo "Docker: $DOCKER_SCAN"
-          
-          if [[ "$UNIT_TESTS" != "success" ||
-                "$SAST" != "success" ||
-                "$SECRETS" != "success" ||
-                "$SCA" != "success" ]]; then
-            echo "GLOBAL QUALITY GATE FAILED"
-            exit 1
-          fi
-          
-          if [[ -n "$DOCKER_IMAGE" &&
-                "$DOCKER_SCAN" != "success" ]]; then
-            echo "DOCKER SECURITY GATE FAILED"
-            exit 1
-          fi
-          
-          echo "GLOBAL QUALITY GATE PASSED"
+          python3 - <<'PY'
+          import os, json
+          results = json.loads(os.environ['RESULTS'])
+          passed = all(v['result'] == 'success' for v in results.values())
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write('## Global Quality Gate\n\n| Control | Result |\n|---|---|\n')
+              for name, value in results.items():
+                  f.write(f"| {name} | {value['result']} |\n")
+              f.write(f'\n**{"PASS" if passed else "FAIL"}**\n')
+          raise SystemExit(0 if passed else 1)
+          PY
   
